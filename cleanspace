@@ -5,10 +5,18 @@
 #   (no option)       scan, show what can go and how each item comes back, ask, then clean
 #   --deep [dir]      also browser caches, idle app caches, the Trash, and build folders
 #                     (node_modules, target, ...) of projects under dir or your code folders
+#   --all [dir]       everything --deep cleans, plus build folders of active projects and what --report finds
+#                     by searching: duplicate files, AI model files, unused apps, leftover app data, large
+#                     downloads and old files, backups, unused Docker volumes. One plan, asked once; your own
+#                     files go to the Trash. Never with --yes.
 #   --older DAYS      with --deep, keep builds of projects edited in the last DAYS days (default 14)
 #   -n, --dry-run     show the plan only, delete nothing
 #   -y, --yes         clean without asking (needed when not run from a terminal)
-#   --review          go through personal space hogs one at a time, asking before each
+#   --review          go through personal space hogs one at a time, asking before each: Downloads, duplicate
+#                     files, AI model files, apps not opened in 90 days, app data no app claims, unused
+#                     Docker volumes, large old files, backups, Node versions
+#   --report          read-only: where your space went, when you last used each big thing, duplicate
+#                     files, and what clean / clean --deep would free (save it: clean --report > report.txt)
 #   --stats           space freed so far, and which caches grow back fastest
 #   --schedule [daily|weekly|off]
 #                     clean automatically whenever free space drops below a limit (default 20G)
@@ -20,8 +28,10 @@
 #
 # Exit codes: 0 done, 1 error, 2 confirmation needed (no terminal, use --yes), 130 interrupted.
 
-VERSION=2.2.0
-unset GUARD GUARDF BACK SIZE NEEDCMD   # item() reads these; never inherit them
+{   # Bash reads a script as it runs it. Inside braces it reads all of it first, so a copy rewritten
+    # in place mid-run (an editor, a git checkout, the schedule's copy being refreshed) can't break this run.
+VERSION=2.3.0
+unset GUARD GUARDF BACK SIZE NEEDCMD TRASH INFO   # item() reads these; never inherit them
 RAW=https://raw.githubusercontent.com/Pantho-Haque/cleanspace/main
 JOB=io.github.pantho-haque.cleanspace
 OS=$(uname -s)
@@ -47,10 +57,10 @@ ok()   { echo "${G}✓${R} $*"; }
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; printf %s "${s%"${s##*[![:space:]]}"}"; }
 
 # ---------------------------------------------------------------- arguments
-DEEP= DRY= YES= AUTO= ACTION= SCHED= OLDER= DIRS=()
+DEEP= ALL= DRY= NOTED= YES= AUTO= ACTION= SCHED= OLDER= DIRS=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --deep) DEEP=1
+    --deep|--all) DEEP=1; [ "$1" = --all ] && ALL=1
             if [ -n "${2:-}" ] && [ "${2#-}" = "$2" ]; then
               [ -d "$2" ] || die "no such folder: $2"; DIRS+=("${2%/}"); shift
             fi ;;
@@ -60,7 +70,7 @@ while [ $# -gt 0 ]; do
     --auto) AUTO=1 YES=1 ;;
     --schedule) ACTION=$1
                 case ${2:-} in daily|weekly|off) SCHED=$2; shift ;; *) SCHED=daily ;; esac ;;
-    --review|--stats|--config|--update|--remove|--version|-h|--help) ACTION=$1 ;;
+    --review|--report|--stats|--config|--update|--remove|--version|-h|--help) ACTION=$1 ;;
     *) die "unknown option: $1 (see cleanspace --help)" ;;
   esac
   shift
@@ -83,7 +93,12 @@ if [ -f "$CONF" ]; then
     esac
   done < "$CONF"
 fi
+[ -n "$ALL" ] && OLDER=${OLDER:-0}   # everything: active projects too, unless --older says otherwise
 OLDER=${OLDER:-$OLDER_CONF}
+if [ -n "$ALL" ] && [ -n "$YES" ]; then
+  echo "cleanspace: --all removes your own files too, so it always shows the plan and asks. Run it in a terminal without --yes (add --dry-run to just see the plan)." >&2
+  exit 2
+fi
 # Keep the schedule's copy of the script (see schedule) in step with this one, e.g. after a git pull.
 [ -z "$AUTO" ] && [ -f "$STATE/cleanspace" ] && [ "$SELF" != "$STATE/cleanspace" ] && ! cmp -s "$SELF" "$STATE/cleanspace" &&
   cp "$SELF" "$STATE/cleanspace"
@@ -158,6 +173,7 @@ ask() {
 }
 
 totrash() {
+  if [ -n "${CLEANSPACE_TRASH:-}" ]; then mkdir -p "$CLEANSPACE_TRASH" && mv "$1" "$CLEANSPACE_TRASH/"; return; fi   # tests
   if [ -x /usr/bin/trash ]; then /usr/bin/trash "$1"                     # macOS 15+
   elif [ "$OS" = Darwin ]; then
     osascript -e 'on run a' -e 'tell application "Finder" to delete POSIX file (item 1 of a)' -e 'end run' "$1" >/dev/null
@@ -165,21 +181,29 @@ totrash() {
   else mkdir -p ~/.local/share/Trash/files && mv "$1" ~/.local/share/Trash/files/; fi
 }
 
+trash_all() { local p rc=0; for p; do [ -e "$p" ] || continue; totrash "$p" >/dev/null 2>&1 || rc=1; done; return $rc; }
+
 # ---------------------------------------------------------------- simple actions
+# Is this script kept where launchd jobs may not read it? macOS privacy rules stop them reading ~/Desktop,
+# ~/Documents, ~/Downloads and iCloud Drive ("Operation not permitted"). Follows symlinks.
+protected_self() {
+  local real=$SELF l
+  while [ -L "$real" ]; do l=$(readlink "$real"); case $l in /*) real=$l ;; *) real=${real%/*}/$l ;; esac; done
+  case $real in "$HOME"/Desktop/*|"$HOME"/Documents/*|"$HOME"/Downloads/*|"$HOME/Library/Mobile Documents"/*) echo "$real" ;; *) return 1 ;; esac
+}
+
 schedule() {
   local when=$1 cron
   if [ "$OS" = Darwin ]; then
-    local plist=$HOME/Library/LaunchAgents/$JOB.plist wd= prog=$SELF real=$SELF l
+    local plist=$HOME/Library/LaunchAgents/$JOB.plist wd= prog=$SELF real
     launchctl bootout "gui/$(id -u)/$JOB" 2>/dev/null; rm -f "$plist" "$STATE/cleanspace"
     [ "$when" = off ] && return
     [ "$when" = weekly ] && wd='<key>Weekday</key><integer>1</integer>'
     mkdir -p "$HOME/Library/LaunchAgents" "$STATE"
-    while [ -L "$real" ]; do l=$(readlink "$real"); case $l in /*) real=$l ;; *) real=${real%/*}/$l ;; esac; done
-    # macOS privacy rules stop launchd jobs reading ~/Desktop, ~/Documents, ~/Downloads and iCloud Drive
-    # ("Operation not permitted"), so a script kept there is run from a copy, refreshed by every manual run.
-    case $real in "$HOME"/Desktop/*|"$HOME"/Documents/*|"$HOME"/Downloads/*|"$HOME/Library/Mobile Documents"/*)
-      prog=$STATE/cleanspace; cp "$real" "$prog" && chmod +x "$prog" || die "cannot copy the script to $prog" ;;
-    esac
+    # A script launchd can't read is run from a copy, refreshed by every manual run.
+    if real=$(protected_self); then
+      prog=$STATE/cleanspace; cp "$real" "$prog" && chmod +x "$prog" || die "cannot copy the script to $prog"
+    fi
     cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -261,6 +285,14 @@ stats() {
   else while IFS=$'\t' read -r k l; do printf "  %-30s %7s/week\n" "$l" "$(human "$k")"; done <<< "$grow"; fi
 }
 
+# A schedule made before 2.2 points launchd straight at a script it can't read, so every scheduled run fails.
+# Remake it (in a subshell: a launchctl failure must not stop this run).
+if [ "$OS" = Darwin ] && [ -z "$AUTO" ] && [ "$ACTION" != --schedule ] && [ "$ACTION" != --remove ] &&
+   [ -f "$HOME/Library/LaunchAgents/$JOB.plist" ] && ! grep -q "<string>$STATE/cleanspace</string>" "$HOME/Library/LaunchAgents/$JOB.plist" &&
+   protected_self >/dev/null; then
+  ( schedule "$(schedule_status)" ) >/dev/null 2>&1 && warn "repaired the schedule: launchd could not read the script from $(tilde "$(protected_self)")"
+fi
+
 case $ACTION in
   -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$SELF"; exit ;;
   --version) echo "cleanspace $VERSION"; exit ;;
@@ -324,7 +356,7 @@ esac
 # Every item is measured first; nothing is deleted until the plan is confirmed.
 # Arrays per item: L label, SEC section, K size in KB, ST status, WHY reason, BK how it comes back,
 # P paths (newline-separated), CMD the tool's own clean command (\x1f-separated).
-N=0 SECT= SBACK= COV=() ROOTS=()
+N=0 NDEF=0 SECT= SBACK= COV=() ROOTS=()
 
 section() { SECT=$1 SBACK=$2; }
 
@@ -344,21 +376,30 @@ excluded() {   # is this label or path excluded in the config?
 safe_path() {  # only ever delete inside home, the cache/config dirs, or folders given to --deep
   local r
   case $1 in ""|/|"$HOME"|*/../*|*/..|*/.) return 1 ;; "$HOME"/*|"$C"/*|"$S"/*) return 0 ;; esac
+  if [ -n "${TRASH:-}" ]; then case $1 in "${CLEANSPACE_APPS:-/Applications}"/?*.app) return 0 ;; esac; fi   # apps: to the Trash only
   for r in "${ROOTS[@]}"; do case $1 in "$r"/*) return 0 ;; esac; done
   return 1
 }
 
-# [GUARD=process] [GUARDF=pattern] [BACK=kind] [SIZE=kb] [NEEDCMD=1] item "label" path... [-- tool clean command...]
+# [GUARD=process] [GUARDF=pattern] [BACK=kind] [SIZE=kb] [NEEDCMD=1] [TRASH=1] [INFO=text] item "label" path... [-- tool clean command...]
 #   GUARD    skip while that process runs     GUARDF  skip while any command line contains pattern
-#   BACK     how it comes back: auto | dl | build | gone | manual:<command to get it back>
+#   BACK     how it comes back: auto | dl | build | gone | trash | manual:<command to get it back>
 #   SIZE     size when there are no paths     NEEDCMD  skip unless the tool's own command is installed
+#   TRASH    move the paths to the Trash instead of deleting them      INFO  shown after the item in the plan
+SEEN=$'\n'
+seen() {   # is path $1, or a folder holding it, already part of an item?
+  local q=$1
+  while [ -n "$q" ] && [ "$q" != "$HOME" ]; do case $SEEN in *$'\n'"$q"$'\n'*) return 0 ;; esac; q=${q%/*}; done
+  return 1
+}
 item() {
   local label=$1 paths=() cmd=() p had=0 k st=todo why= run=
   shift
   while [ $# -gt 0 ] && [ "$1" != -- ]; do
-    p=${1%/}; had=1
-    case $'\n'"${paths[*]}"$'\n' in *$'\n'"$p"$'\n'*) shift; continue ;; esac     # listed twice
-    if safe_path "$p" && ! excluded "$p"; then paths+=("$p"); COV+=("$p"); fi
+    p=${1%/}
+    seen "$p" && { shift; continue; }       # listed already, here or in another item
+    had=1
+    if safe_path "$p" && ! excluded "$p"; then paths+=("$p"); COV+=("$p"); SEEN="$SEEN$p"$'\n'; fi
     shift
   done
   [ "${1:-}" = -- ] && { shift; cmd=("$@"); }
@@ -371,7 +412,7 @@ item() {
   elif [ -n "${NEEDCMD:-}" ] && ! command -v "${cmd[0]}" >/dev/null; then st=skip why="${cmd[0]} is not on PATH"
   elif [ -n "$AUTO" ]; then case ${BACK:-$SBACK} in manual:*) st=skip why="needs a manual reinstall, so the schedule leaves it" ;; esac
   fi
-  L[N]=$label SEC[N]=$SECT K[N]=${k:-0} ST[N]=$st WHY[N]=$why BK[N]=${BACK:-$SBACK} RUN[N]=$run
+  L[N]=$label SEC[N]=$SECT K[N]=${k:-0} ST[N]=$st WHY[N]=$why BK[N]=${BACK:-$SBACK} RUN[N]=$run ND[N]=${NEEDCMD:-} TR[N]=${TRASH:-} INF[N]=${INFO:-}
   local IFS=$'\n'; P[N]="${paths[*]}"
   IFS=$'\x1f'; CMD[N]="${cmd[*]}"
   N=$((N + 1))
@@ -433,10 +474,12 @@ obsolete_extensions() {
   done
 }
 
-# Cache folders no other item covers and that nothing has touched for a week (so the app is idle).
+# Cache folders no other item covers and that nothing has touched for a week (so the app is idle); with --all,
+# every one. Found by listing the cache folders (and ~/.cache on macOS), not from a list of apps.
 idle_caches() {
-  local e r name
-  for e in "$C"/*; do
+  local e r name xc=
+  [ "$OS" = Darwin ] && xc=$HOME/.cache
+  for e in "$C"/* ${xc:+"$xc"/*}; do
     [ -d "$e" ] || continue
     name=${e##*/}
     case $name in   # Apple's own, AI models, and apps whose "cache" holds data or licences (Mole's protection list)
@@ -444,9 +487,9 @@ idle_caches() {
       ms-playwright|kitty|tealdeer|org.R-project.R|com.nssurge.*|app.cotypist.*|com.displaylink.*|com.lasersoft-imaging.*|\
       GIPPseudonymousID|CCTClearcutLogger|com.1password.*|com.agilebits.*|com.bitwarden.*|*keepassxc*) continue ;;
     esac
-    if [ "$OS" = Darwin ]; then case $name in *.*) ;; *) continue ;; esac; fi   # bundle ids only, not system folders
+    if [ "$OS" = Darwin ] && [ "${e%/*}" = "$C" ]; then case $name in *.*) ;; *) continue ;; esac; fi   # bundle ids only, not system folders
     for r in "${COV[@]}"; do case $r in "$e"|"$e"/*) continue 2 ;; esac; done
-    recent "$e" 7 && continue
+    [ -z "$ALL" ] && recent "$e" 7 && continue
     echo "$e"
   done
 }
@@ -619,7 +662,8 @@ scan() {
     BACK=dl item "Chrome updater downloads" "$S/Google/GoogleUpdater/crx_cache"
     BACK=gone item "Crash reporter caches" "$C/SentryCrash" "$C/KSCrash"
     GUARD=steam_osx item "Steam caches" "$S/Steam/htmlcache" "$S/Steam/logs" "$S/Steam/steamapps/shadercache"
-    BACK=gone item "Docker installer" "$S/com.docker.install"
+    # Docker Desktop stages its updates here (in_progress/): only take it once nothing has changed for a day.
+    BACK=dl collect "Docker update leftovers" < <(d="$S/com.docker.install"; [ -d "$d" ] && ! recent "$d" 1 && echo "$d")
   else
     item "Thumbnails"           "$C/thumbnails" ~/.thumbnails
     GUARD=steam item "Steam caches" ~/.local/share/Steam/{htmlcache,logs,steamapps/shadercache}
@@ -635,16 +679,19 @@ scan() {
     L[N]="Docker" SEC[N]=$SECT K[N]=0 ST[N]=skip WHY[N]="not running" BK[N]=dl P[N]= CMD[N]=; N=$((N + 1))
   fi
 
+  NDEF=$N   # items before this are the default tier; the rest are --deep
   if [ -n "$DEEP" ]; then
     section "Browser caches (history, logins and bookmarks are kept)" auto
     if [ "$OS" = Darwin ]; then
       GUARD=Arc              collect "Arc cache"     < <(echo "$C/Arc"; echo "$C/company.thebrowser.Browser"; chromium_leaves "$S/Arc/User Data")
+      GUARD=Dia              collect "Dia cache"     < <(echo "$C/Dia"; echo "$C/company.thebrowser.dia"; chromium_leaves "$S/Dia/User Data")
       GUARD="Google Chrome"  collect "Chrome cache"  < <(echo "$C/Google/Chrome"; chromium_leaves "$S/Google/Chrome")
       GUARD=Chromium         collect "Chromium cache" < <(echo "$C/Chromium"; chromium_leaves "$S/Chromium")
       GUARD="Brave Browser"  collect "Brave cache"   < <(echo "$C/BraveSoftware"; chromium_leaves "$S/BraveSoftware/Brave-Browser")
       GUARD="Microsoft Edge" collect "Edge cache"    < <(echo "$C/Microsoft Edge"; chromium_leaves "$S/Microsoft Edge")
       GUARD=Vivaldi          collect "Vivaldi cache" < <(echo "$C/Vivaldi"; chromium_leaves "$S/Vivaldi")
       GUARD=firefox          item "Firefox cache"   "$C/Firefox"
+      GUARD=zen              item "Zen cache"       "$C/zen"
       GUARD=Safari           item "Safari cache"    "$C/com.apple.Safari"
       GUARD=Arc       BACK=dl item "Arc AI model"    "$S/Arc/User Data/OptGuideOnDeviceModel"
       GUARD="Google Chrome" BACK=dl item "Chrome AI model" "$S/Google/Chrome/OptGuideOnDeviceModel"
@@ -658,8 +705,14 @@ scan() {
       GUARD=chrome BACK=dl item "Chrome AI model" "$S/google-chrome/OptGuideOnDeviceModel"
     fi
 
-    section "Idle app caches" auto
-    collect "Caches unused for a week" < <(idle_caches)
+    if [ -n "$ALL" ]; then   # one item per big cache, so you can see each and skip any by number
+      section "Other app caches" auto
+      local e small=()
+      while IFS= read -r e; do
+        if [ "$(kb "$e")" -ge 51200 ]; then INFO=$(tilde "$e") item "$(short "Cache: ${e##*/}")" "$e"; else small+=("$e"); fi
+      done < <(idle_caches)
+      item "Small app caches (${#small[@]})" "${small[@]}"
+    else section "Idle app caches" auto; collect "Caches unused for a week" < <(idle_caches); fi
     if [ "$OS" = Darwin ]; then   # Adobe media caches: large, rebuild slowly, so only when idle for a week
       collect "Adobe caches unused for a week" < <(for d in "$C/Adobe" "$S/Adobe/Common/Media Cache Files" "$S/Adobe/Common/Media Cache"; do
         [ -d "$d" ] && ! recent "$d" 7 && echo "$d"; done)
@@ -676,12 +729,13 @@ scan() {
 
     section "Project builds ($(for r in "${ROOTS[@]}"; do printf '%s ' "$(tilde "$r")"; done | sed 's/ $//'))" build
     project_builds
+    [ -n "$ALL" ] && personal
   fi
 }
 
 note() {  # report a path without deleting it, if it's over 100M
   local k; k=$(kb "${@:2}")
-  [ "$k" -gt 102400 ] && printf "  ${D}·${R}  %-30s %7s  ${D}%s${R}\n" "$1" "$(human "$k")" "$(tilde "$2")"
+  [ "$k" -gt 102400 ] && NOTED=1 && printf "  ${D}·${R}  %-30s %7s  ${D}%s${R}\n" "$1" "$(human "$k")" "$(tilde "$2")"
 }
 
 notes() {
@@ -705,6 +759,11 @@ notes() {
   fi
   [ -z "$DEEP" ] && echo "  ${D}Run clean --deep for browser caches, idle app caches, the Trash and old project builds.${R}"
   docker_cap
+  if [ -n "$NOTED" ] && [ -n "$ASK" ] && [ -z "$YES$DRY" ]; then
+    echo; ask "Go through these now? You decide each one (same as clean --review)" || return 0
+    rm -rf "$STATE/lock"; LOCKED=        # exec keeps our pid, so drop the lock or --review sees itself running
+    exec "$SELF" --review
+  fi
 }
 
 # Docker Desktop keeps up to 20 GB of build cache between cleans by default. Offer to cap it at 5 GB.
@@ -751,6 +810,7 @@ back_text() {
     dl)    echo "re-downloads when needed" ;;
     build) echo "comes back on your next install/build" ;;
     gone)  echo "${Y}permanent${R}" ;;
+    trash) echo "to the Trash" ;;
     manual:*) echo "${Y}comes back with: ${1#manual:}${R}" ;;
   esac
 }
@@ -759,23 +819,194 @@ back_text() {
 lock_and_roots() {
   [ -n "$DRY" ] || lock
   if [ -n "$DEEP" ]; then
-    local d r seen=
+    local d r e
     [ ${#DIRS[@]} -gt 0 ] || DIRS=("${CDIRS[@]}")
     [ ${#DIRS[@]} -gt 0 ] || DIRS=(~/Desktop ~/Documents ~/Developer ~/Development ~/code ~/Code ~/dev ~/projects ~/Projects
                                     ~/src ~/repos ~/Repos ~/GitHub ~/work ~/Workspace ~/workspace ~/www)
     for d in "${DIRS[@]}"; do
       r=$(cd -P "$d" 2>/dev/null && pwd -P) || continue
       [ "$r" = / ] && die "refusing to search /"
-      case "$seen" in *$'\n'"$r"$'\n'*) continue ;; esac
-      seen="$seen"$'\n'"$r"$'\n'; ROOTS+=("$r")
+      for e in "${ROOTS[@]}"; do [ "$r" -ef "$e" ] && continue 2; done   # same folder (~/code and ~/Code on macOS)
+      ROOTS+=("$r")
     done
     [ ${#ROOTS[@]} -gt 0 ] || warn "no code folders found; pass one with --deep DIR or set deep_dir in cleanspace --config"
   fi
 }
 
+# ---------------------------------------------------------------- finders (shared by --review and --report)
+# Each finds one kind of space you may not need any more, with the signal that says so.
+fsize()  { if [ "$OS" = Darwin ]; then stat -f %z "$1"; else stat -c %s "$1"; fi 2>/dev/null; }
+fmtime() { if [ "$OS" = Darwin ]; then stat -f %m "$1"; else stat -c %Y "$1"; fi 2>/dev/null; }
+ago()    { local d=$(( ($(date +%s) - $1) / 86400 )); case $d in 0|-*) echo today ;; 1) echo yesterday ;; *) echo "$d days ago" ;; esac; }
+heading() { [ -n "$VIS" ] && printf %s "$EL"; echo; echo "${B}$1${R}${2:+  ${D}$2${R}}"; }
+
+# A file of yours, not one an app or tool manages: outside ~/Library, hidden folders, app bundles and build folders.
+user_file() {
+  local c
+  case $1 in "$HOME"/Library/*|*/.*|*.app/*) return 1 ;; esac
+  for c in $BUILD_NAMES; do case $1 in */"$c"/*) return 1 ;; esac; done
+}
+
+# stdin: file paths. Prints "kb <tab> copy <tab> original" for each file whose content is byte-for-byte the same
+# as an earlier one: same size first, then cmp. Hard links are skipped (deleting one frees nothing).
+dupes() {
+  local a f prev= reps=() r
+  while IFS=$'\t' read -r a f; do
+    [ -n "$f" ] || continue
+    [ "$a" = "$prev" ] || reps=()
+    prev=$a
+    for r in "${reps[@]}"; do
+      [ "$r" -ef "$f" ] && continue 2
+      cmp -s "$r" "$f" && { printf '%s\t%s\t%s\n' "$(kb "$f")" "$f" "$r"; continue 2; }
+    done
+    reps+=("$f")
+  done < <(while IFS= read -r f; do printf '%s\t%s\n' "$(fsize "$f")" "$f"; done | sort -t$'\t' -k1,1n -k2)
+}
+
+# AI model weights over 100M in your code folders (hidden and build folders skipped). "kb <tab> path", biggest first.
+model_files() {
+  [ ${#ROOTS[@]} -gt 0 ] || return 0
+  local n x=() f
+  for n in $BUILD_NAMES; do x+=(-o -name "$n"); done
+  find "${ROOTS[@]}" -type d \( -name '.*' "${x[@]}" \) -prune -o -type f -size +100M \( -iname '*.gguf' -o -iname '*.safetensors' \
+       -o -iname '*.ckpt' -o -iname '*.pt' -o -iname '*.pth' -o -iname '*.onnx' -o -iname '*.h5' -o -iname '*.tflite' -o -iname '*.mlmodel' \) \
+       -print 2>/dev/null | while IFS= read -r f; do printf '%s\t%s\n' "$(kb "$f")" "$f"; done | sort -rn
+}
+
+# The data and caches an app keeps under its name or bundle id.
+app_data() {
+  local p
+  [ -n "$1" ] || return 0
+  for p in "$S/$1" "$C/$1" ${2:+"$S/$2" "$C/$2" "$HOME/Library/Containers/$2"}; do [ -e "$p" ] && echo "$p"; done
+}
+
+# macOS apps over 300M with their data. Sets APPS, one line per app, biggest first:
+#   total kb <tab> name <tab> app kb <tab> data kb <tab> last opened (epoch, 0 = no record) <tab> data changed in 90 days (1/0)
+#   <tab> path <tab> bundle id (- = none)
+# and APPKEYS, every installed app's name and bundle id, for has_app. Spotlight's "last opened" is missing for apps
+# started from a terminal or another app, so an app whose data changed recently counts as in use too.
+apps_scan() {
+  local a n id app data t dp p fresh
+  APPS= APPKEYS=
+  [ "$OS" = Darwin ] || return 0
+  for a in "${CLEANSPACE_APPS:-/Applications}"/*.app "$HOME"/Applications/*.app; do   # tests point CLEANSPACE_APPS at a fake folder
+    [ -d "$a" ] || continue
+    n=${a##*/}; n=${n%.app}; [ -n "$n" ] || continue
+    id=$(mdls -raw -name kMDItemCFBundleIdentifier "$a" 2>/dev/null); [ "$id" = "(null)" ] && id=
+    APPKEYS="$APPKEYS$n"$'\n'"${id:-$n}"$'\n'
+    dp=(); while IFS= read -r p; do dp+=("$p"); done < <(app_data "$n" "$id")
+    app=$(kb "$a") data=$(kb "${dp[@]}")
+    [ $((app + data)) -ge 307200 ] || continue
+    t=$(date -j -f '%Y-%m-%d %H:%M:%S %z' "$(mdls -raw -name kMDItemLastUsedDate "$a" 2>/dev/null)" +%s 2>/dev/null)
+    fresh=0; for p in "${dp[@]}"; do recent "$p" 90 && { fresh=1; break; }; done
+    APPS="$APPS$((app + data))"$'\t'"$n"$'\t'"$app"$'\t'"$data"$'\t'"${t:-0}"$'\t'"$fresh"$'\t'"$a"$'\t'"${id:--}"$'\n'
+  done
+  APPS=$(printf %s "$APPS" | sort -rn)
+}
+
+# Apps from APPS (run apps_scan first) you may not use: not Apple's, not opened in 90 days, data unchanged for 90
+# days. "kb <tab> name <tab> when last opened, in words <tab> path <tab> bundle id (may be empty)".
+idle_apps() {
+  local k n app data t fresh a id now; now=$(date +%s)
+  while IFS=$'\t' read -r k n app data t fresh a id; do
+    [ -n "$n" ] || continue
+    [ "$id" = - ] && id=
+    case $id in com.apple.*) continue ;; esac
+    [ "$t" != 0 ] && [ $(( (now - t) / 86400 )) -lt 90 ] && continue
+    [ "$fresh" = 1 ] && continue
+    if [ "$t" = 0 ]; then t="no record of opening it"; else t="last opened $(ago "$t")"; fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$k" "$n" "$t" "$a" "$id"
+  done <<< "$APPS"
+}
+
+short() { if [ ${#1} -le 30 ]; then printf %s "$1"; else printf '%s…' "${1:0:29}"; fi; }
+
+# --all: your own files and data, found by searching. Each becomes an item that goes to the Trash (Docker volumes
+# can't, so they are deleted) and says where it is. Runs at the end of scan, so anything a cache or build item
+# already holds is skipped (seen).
+personal() {
+  local k p f r d n used a id dp big
+  section "Your files (moved to the Trash, so you can put them back)" trash
+  progress "large files"
+  big=$(find "$HOME" -xdev -type f -size +100M 2>/dev/null | while IFS= read -r f; do user_file "$f" && echo "$f"; done)
+  while IFS=$'\t' read -r k p; do
+    [ "$k" -gt 102400 ] || break
+    TRASH=1 INFO=$(tilde "$p") item "$(short "Download: ${p##*/}")" "$p"
+  done < <(du -sk "$HOME/Downloads"/* 2>/dev/null | sort -rn)
+  while IFS=$'\t' read -r k f r; do
+    [ -n "$f" ] || continue
+    seen "$r" && continue                  # the original is already going: keep this copy
+    TRASH=1 INFO="$(tilde "$f"), same as $(tilde "$r")" item "$(short "Copy: ${f##*/}")" "$f"
+  done < <(printf '%s\n' "$big" | dupes | sort -rn)
+  while IFS=$'\t' read -r k f; do
+    [ -n "$f" ] && TRASH=1 INFO="$(tilde "$f"), changed $(ago "$(fmtime "$f")")" item "$(short "Model: ${f##*/}")" "$f"
+  done < <(model_files)
+  while IFS= read -r f; do   # over 1G and untouched for 6 months
+    [ -n "$f" ] && [ "$(fsize "$f")" -gt 1073741824 ] && [ -z "$(find "$f" -mtime -180 2>/dev/null)" ] &&
+      TRASH=1 INFO="$(tilde "$f"), changed $(ago "$(fmtime "$f")")" item "$(short "Old file: ${f##*/}")" "$f"
+  done <<< "$big"
+  for d in "$S/MobileSync/Backup" "$HOME/Library/Developer/Xcode/Archives" "$HOME/.cache/huggingface/hub" "$HOME/.android/avd"; do
+    while IFS=$'\t' read -r k p; do
+      [ "$k" -gt 102400 ] || break
+      TRASH=1 INFO=$(tilde "$p") item "$(short "${d##*/}: ${p##*/}")" "$p"
+    done < <(du -sk "$d"/* 2>/dev/null | sort -rn)
+  done
+  for p in "$HOME"/.nvm/versions/node/*/; do
+    [ -d "$p" ] || continue; p=${p%/}
+    case $(command -v node) in "$p"/*) continue ;; esac            # the one in use
+    TRASH=1 INFO=$(tilde "$p") item "Node ${p##*/} (nvm)" "$p"
+  done
+  GUARD=ollama TRASH=1 INFO="all of them; clean --review picks one by one" item "Ollama models" "$HOME/.ollama/models"
+  if [ "$OS" = Darwin ]; then
+    progress "apps"
+    apps_scan
+    while IFS=$'\t' read -r k n used a id; do
+      dp=(); while IFS= read -r p; do dp+=("$p"); done < <(app_data "$n" "$id")
+      GUARD=$n TRASH=1 INFO="the app and its data, $used" item "$(short "App: $n")" "$a" "${dp[@]}"
+    done < <(idle_apps)
+    while IFS=$'\t' read -r k p; do
+      [ -n "$p" ] && TRASH=1 INFO="$(tilde "$p"), no installed app claims it" item "$(short "Leftover: ${p##*/}")" "$p"
+    done < <(unclaimed)
+  fi
+  section "Docker volumes no container uses" gone
+  while IFS=$'\t' read -r k n; do
+    [ -n "$n" ] && SIZE=$k item "$(short "Volume: $n")" -- docker volume rm "$n"
+  done < <(docker_unused_volumes)
+}
+
+# Does app-data folder $1 belong to an installed app? Its name or bundle id, either way round, any case, or
+# the same vendor (com.docker.install belongs with com.docker.docker). Errs towards "yes", so a folder is only
+# called unclaimed when nothing installed resembles it.
+has_app() {
+  printf %s "$APPKEYS" | awk -v n="$1" 'BEGIN { n = tolower(n) }
+    length($0) > 2 { k = tolower($0); if (index(k, n) || index(n, k) == 1) f = 1
+                     if (split(k, c, ".") >= 3 && index(n, c[1] "." c[2] ".") == 1) f = 1 } END { exit !f }'
+}
+
+# App data folders over 300M that no installed app claims (run apps_scan first). "kb <tab> path", biggest first.
+unclaimed() {
+  [ "$OS" = Darwin ] || return 0
+  local k p n
+  while IFS=$'\t' read -r k p; do
+    n=${p##*/}
+    case $n in ""|com.apple.*|Caches|CrashReporter|MobileSync|CloudDocs|AddressBook|Knowledge|FileProvider) continue ;; esac
+    has_app "$n" || printf '%s\t%s\n' "$k" "$p"
+  done < <(du -sk "$S"/* "$HOME/Library/Containers"/* 2>/dev/null | awk -F'\t' '$1 >= 307200' | sort -rn)
+}
+
+# Docker volumes over 1M that no container, running or stopped, uses. "kb <tab> name", biggest first.
+docker_unused_volumes() {
+  command -v docker >/dev/null && docker info >/dev/null 2>&1 || return 0
+  docker system df -v 2>/dev/null | awk '/^Local Volumes space usage/ { s = 1; next } s && /^VOLUME NAME/ { h = 1; next }
+    h && NF == 0 { exit }
+    h && $(NF-1) == "0" { v = $NF; n = v + 0; u = v; gsub(/[0-9.]/, "", u)
+      m = u=="kB" || u=="KB" ? 1e3 : u=="MB" ? 1e6 : u=="GB" ? 1e9 : u=="TB" ? 1e12 : 1
+      if (n * m >= 1048576) printf "%d\t%s\n", n * m / 1024, $1 }' | sort -rn
+}
+
 if [ "$ACTION" = --review ]; then
   [ -n "$DRY" ] || [ -n "$ASK" ] || die "--review needs an interactive terminal"
-  lock_and_roots
+  DEEP=1 lock_and_roots    # code folders, for model files
   trashed=0
 
   pick() {   # ask about each entry of dir $1 over 100M, biggest first.  $2 = trash | delete
@@ -798,6 +1029,7 @@ if [ "$ACTION" = --review ]; then
     def=$(cat ~/.nvm/alias/default 2>/dev/null)
     defv=$(for vp in "$nv/v${def#v}"*; do [ -d "$vp" ] && basename "$vp"; done | sort -V | tail -1)   # what nvm's default resolves to
     for vp in "$nv"/*/; do
+      [ -d "$vp" ] || continue   # no versions installed: the glob stays literal
       v=$(basename "$vp")
       case $(command -v node) in "$nv/$v/"*) printf "  ${D}·  %-8s in use, kept${R}\n" "$v"; continue ;; esac
       tag=; [ -n "$def" ] && [ "$v" = "$defv" ] && tag="  ${Y}(nvm default)${R}"
@@ -817,11 +1049,82 @@ if [ "$ACTION" = --review ]; then
     fi
   fi
 
+  if [ -d ~/.ollama/models ]; then
+    echo; echo "${B}Ollama models${R}"
+    k=$(kb ~/.ollama/models)
+    if command -v ollama >/dev/null && ollama list >/dev/null 2>&1; then
+      while read -r m _ s u _; do
+        ask "  $(printf '%7s' "$s$u")  $m → delete?" && ollama rm "$m" >/dev/null
+      done < <(ollama list | tail -n +2)
+    else   # server not running: ollama can't list or remove, so offer the whole folder
+      ask "  $(printf '%7s' "$(human "$k")")  all Ollama models (start Ollama to pick them one by one) → delete?" &&
+        rm -rf ~/.ollama/models
+    fi
+    total=$(( total + k - $(kb ~/.ollama/models) ))
+  fi
+
   echo; echo "${B}Other personal data${R}"
   pick "$S/MobileSync/Backup"            delete   # iOS device backups
   pick ~/Library/Developer/Xcode/Archives delete
   pick ~/.cache/huggingface/hub           delete   # downloaded AI models
   pick ~/.android/avd                     delete   # Android emulators
+
+  progress "duplicate files"
+  lines=$(find "$HOME" -xdev -type f -size +100M 2>/dev/null | while IFS= read -r f; do user_file "$f" && echo "$f"; done | dupes | sort -rn)
+  [ -n "$VIS" ] && printf %s "$EL"
+  if [ -n "$lines" ]; then
+    echo; echo "${B}Duplicate files${R}  ${D}(the same content twice: the copy goes to the Trash, the original stays)${R}"
+    while IFS=$'\t' read -r k f r; do
+      [ -e "$f" ] && [ -e "$r" ] || continue
+      ask "  $(printf '%7s' "$(human "$k")")  $(tilde "$f")  ${D}same as $(tilde "$r")${R}  → trash the copy?" &&
+        totrash "$f" && trashed=$(( trashed + k ))
+    done <<< "$lines"
+  fi
+
+  progress "model files"
+  lines=$(model_files)
+  [ -n "$VIS" ] && printf %s "$EL"
+  if [ -n "$lines" ]; then
+    echo; echo "${B}AI model files in your projects${R}  ${D}(weights you downloaded or trained; moved to the Trash)${R}"
+    while IFS=$'\t' read -r k f; do
+      [ -e "$f" ] || continue
+      ask "  $(printf '%7s' "$(human "$k")")  $(tilde "$f")  ${D}changed $(ago "$(fmtime "$f")")${R}  → trash?" &&
+        totrash "$f" && trashed=$(( trashed + k ))
+    done <<< "$lines"
+  fi
+
+  if [ "$OS" = Darwin ]; then
+    progress "apps"
+    apps_scan; hdr=
+    [ -n "$VIS" ] && printf %s "$EL"
+    while IFS=$'\t' read -r k n used a id; do
+      [ -n "$n" ] || continue
+      pgrep -x "$n" >/dev/null 2>&1 && continue                        # running right now
+      [ -n "$hdr" ] || { echo; echo "${B}Apps you have not opened in 90 days${R}  ${D}(the app and its data go to the Trash)${R}"; hdr=1; }
+      ask "  $(printf '%7s' "$(human "$k")")  $n  ${D}$used${R}  → trash the app and its data?" || continue
+      dp=(); while IFS= read -r p; do dp+=("$p"); done < <(app_data "$n" "$id")
+      if ! totrash "$a" 2>/dev/null; then warn "could not move $n to the Trash (installed by an administrator?): drag it there in Finder"; continue; fi
+      for p in "${dp[@]}"; do totrash "$p" 2>/dev/null; done
+      trashed=$(( trashed + k ))
+    done < <(idle_apps)
+
+    lines=$(unclaimed)
+    if [ -n "$lines" ]; then
+      echo; echo "${B}App data no installed app claims${R}  ${D}(an uninstalled app's leftovers, or a command-line tool's data: check first; moved to the Trash)${R}"
+      while IFS=$'\t' read -r k p; do
+        [ -e "$p" ] || continue
+        ask "  $(printf '%7s' "$(human "$k")")  $(tilde "$p")  → trash?" && totrash "$p" && trashed=$(( trashed + k ))
+      done <<< "$lines"
+    fi
+  fi
+
+  lines=$(docker_unused_volumes)
+  if [ -n "$lines" ]; then
+    echo; echo "${B}Docker volumes no container uses${R}  ${D}(deleted for good: a volume can hold a database)${R}"
+    while IFS=$'\t' read -r k v; do
+      ask "  $(printf '%7s' "$(human "$k")")  $v  → delete?" && docker volume rm "$v" >/dev/null && total=$(( total + k ))
+    done <<< "$lines"
+  fi
 
   echo; echo "${B}Large files untouched for 6 months${R}  ${D}(over 1G, outside hidden and app folders; moved to Trash)${R}"
   progress "large files"
@@ -835,6 +1138,123 @@ if [ "$ACTION" = --review ]; then
   echo; echo "${B}Deleted:${R} ${G}$(human $total)${R}   ${B}Moved to Trash:${R} $(human $trashed)  ${D}(empty the Trash to free it)${R}"
   [ -z "$DRY" ] && [ "$total" -gt 0 ] && mkdir -p "$STATE" && printf '%s\treview\t%s\t%s\n' "$(date +%s)" "$total" "$total" >> "$HIST"
   exit
+fi
+
+# ---------------------------------------------------------------- report
+# --report is read-only: nothing is deleted or asked. Each big thing gets a usage signal (when the app
+# was last opened, when the project was last edited, whether a file is a byte-for-byte copy), so you can
+# decide what goes. The "safe to clean" part is the same scan clean --deep runs.
+report() {
+  local i k p n f r app data used t lines tot=0 deep=0 held=0 x label now dups dk=0
+  now=$(date +%s) x=()
+  # The two walks of your whole home folder are the slow part: run them alongside the scan.
+  local tmp duj fj; tmp=$(mktemp -d "${TMPDIR:-/tmp}/cleanspace.XXXXXX") || die "cannot create a temp folder"
+  du -sk "$HOME"/* "$HOME"/.[!.]* 2>/dev/null | sort -rn | head -10 > "$tmp/home" & duj=$!
+  find "$HOME" -xdev -type f -size +100M > "$tmp/big" 2>/dev/null & fj=$!
+  echo "${B}cleanspace report${R}  $(date '+%F %H:%M')"
+  echo "Disk: $(df -Ph "$HOME" | awk 'NR==2 {print $2 " total, " $4 " free (" $5 " used)"}')"
+  scan
+
+  heading "Safe to clean" "(caches and build folders; how each comes back is on the right)"
+  lines=
+  for ((i = 0; i < N; i++)); do
+    case ${ST[i]} in
+      todo) if [ "$i" -lt "$NDEF" ]; then tot=$((tot + K[i])); else deep=$((deep + K[i])); fi
+            lines="$lines${K[i]}"$'\t'"$i"$'\n' ;;
+      skip) held=$((held + K[i])) ;;
+    esac
+  done
+  while IFS=$'\t' read -r k i; do
+    [ -n "$i" ] || continue
+    if [ "$i" -lt "$NDEF" ]; then t=clean; else t="clean --deep"; fi
+    printf "  %-30s %7s  %-12s  ${D}%s${R}\n" "${L[i]}" "$(human "$k")" "$t" "$(back_text "${BK[i]}")"
+  done < <(printf %s "$lines" | sort -rn | head -12)
+  echo "  clean frees ${G}${B}$(human $tot)${R} · clean --deep frees ${G}${B}$(human $((tot + deep)))${R}"
+  [ "$held" -gt 0 ] && echo "  ${D}$(human $held) more is held by running apps or needs a missing tool (clean --deep --dry-run says which)${R}"
+  [ -n "${KEPT_NOTE:-}" ] && echo "  ${D}$KEPT_NOTE${R}"
+
+  progress "your home folder"
+  wait "$duj"; lines=$(cat "$tmp/home")
+  heading "Where the space is" "(biggest folders in your home)"
+  while IFS=$'\t' read -r k p; do [ -n "$p" ] && printf "  %-30s %7s\n" "$(tilde "$p")" "$(human "$k")"; done <<< "$lines"
+
+  if [ "$OS" = Darwin ]; then
+    progress "apps"
+    apps_scan
+    heading "Apps" "(the app + its data and caches · when you last opened it)"
+    while IFS=$'\t' read -r k n app data t fresh _; do
+      [ -n "$n" ] || continue
+      if [ "$t" != 0 ] && [ $(( (now - t) / 86400 )) -lt 90 ]; then used="last opened $(ago "$t")"
+      elif [ "$fresh" = 1 ]; then used="its data changed in the last 90 days"
+      elif [ "$t" = 0 ]; then used="${Y}no record of opening it${R}"
+      else used="${Y}last opened $(ago "$t")${R}"; fi
+      printf "  %-30s %7s  ${D}%s app + %s data ·${R} %s\n" "$n" "$(human "$k")" "$(human "$app")" "$(human "$data")" "$used"
+    done < <(printf '%s\n' "$APPS" | head -15)
+
+    progress "app data"
+    lines=$(unclaimed)
+    if [ -n "$lines" ]; then
+      heading "App data no installed app claims" "(left by an uninstalled app, or used by a command-line tool: check first)"
+      while IFS=$'\t' read -r k p; do printf "  %-30s %7s  ${D}%s${R}\n" "${p##*/}" "$(human "$k")" "$(tilde "$p")"; done <<< "$lines"
+    fi
+  fi
+
+  if [ ${#ROOTS[@]} -gt 0 ]; then
+    progress "projects"
+    for n in $BUILD_NAMES; do x+=(-o -name "$n"); done
+    lines=
+    while IFS=$'\t' read -r n f; do
+      p=${f%/*}
+      owned "$n" "$p" && lines="$lines$p"$'\t'"$n"$'\t'"$(kb "$f")"$'\n'
+    done < <(find "${ROOTS[@]}" -type d \( "${x[@]:1}" \) -print -prune \
+               -o -type d \( -name '.*' -o -path "$HOME/Library" \) -prune 2>/dev/null | awk -F/ '{print $NF "\t" $0}')
+    heading "Project build folders" "(clean --deep removes them from projects idle over $OLDER days, unless committed to git)"
+    while IFS=$'\t' read -r k p n; do
+      [ -n "$p" ] || continue
+      if [ "$OLDER" -gt 0 ] && active "$p" "$OLDER"; then label="edited in the last $OLDER days" t=
+      elif active "$p" 90; then label="idle over $OLDER days" t=
+      else label="idle over 90 days" t=$Y; fi
+      printf "  %7s  ${t}%-30s${R} %s ${D}(%s)${R}\n" "$(human "$k")" "$label" "$(tilde "$p")" "${n# }"
+    done < <(printf %s "$lines" | awk -F'\t' '{ k[$1] += $3; n[$1] = n[$1] " " $2 } END { for (p in k) printf "%d\t%s\t%s\n", k[p], p, n[p] }' | sort -rn | head -15)
+  fi
+
+  # Largest files, and byte-for-byte copies among everything over 100M (same size, then cmp).
+  progress "large files"
+  wait "$fj"
+  lines=$(while IFS= read -r f; do printf '%s\t%s\t%s\n' "$(kb "$f")" "$(fsize "$f")" "$f"; done < "$tmp/big" | sort -rn)
+  rm -rf "$tmp"
+  heading "Largest files" "(over 100M · last changed)"
+  while IFS=$'\t' read -r k _ f; do
+    [ -n "$f" ] && printf "  %7s  %-16s ${D}%s${R}\n" "$(human "$k")" "$(ago "$(fmtime "$f")")" "$(tilde "$f")"
+  done < <(printf '%s\n' "$lines" | head -15)
+
+  while IFS=$'\t' read -r k f r; do
+    [ -n "$f" ] || continue
+    dups="$dups  $(printf %7s "$(human "$k")")  $(tilde "$f")"$'\n'"           ${D}same as $(tilde "$r")${R}"$'\n'
+    dk=$((dk + k))
+  done < <(printf '%s\n' "$lines" | cut -f3 | while IFS= read -r f; do [ -n "$f" ] && user_file "$f" && echo "$f"; done | dupes | sort -rn)
+  if [ -n "$dups" ]; then
+    heading "Duplicate files" "(identical content; keeping one frees up to $(human $dk), less if they are APFS copies sharing space)"
+    printf %s "$dups"
+  fi
+
+  if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+    heading "Docker" "(clean removes unused images and build cache; never containers or volumes)"
+    docker system df 2>/dev/null | sed 's/^/  /'
+    echo "  ${D}Unused volumes can hold databases: clean --review asks about each one.${R}"
+  fi
+
+  [ -n "$VIS" ] && printf %s "$EL"
+  notes
+  echo; echo "${B}Next${R}  clean --deep frees the safe part · clean --all cleans everything above (one plan, asked once; your files go to the Trash)"
+  echo "      ${D}Not cleanable from here: swap (restart) and Docker's disk image (Docker Desktop → Troubleshoot → Clean / Purge data).${R}"
+}
+
+if [ "$ACTION" = --report ]; then
+  DEEP=1 DRY=1 YES=1   # deep scan, nothing deleted, nothing asked
+  lock_and_roots
+  report
+  exit 0
 fi
 
 if [ -n "$AUTO" ]; then
@@ -853,7 +1273,7 @@ scan
 [ -n "$VIS" ] && printf %s "$EL"
 
 # ---------------------------------------------------------------- plan
-TODO=() plan_kb=0 nclean=0 nexcl=0 last=
+TODO=() plan_kb=0 plan_tr=0 nclean=0 nexcl=0 last=
 for ((i = 0; i < N; i++)); do
   case ${ST[i]} in clean) nclean=$((nclean + 1)); continue ;; excluded) nexcl=$((nexcl + 1)); continue ;; esac
   [ "${SEC[i]}" != "$last" ] && { echo; echo "${B}${SEC[i]}${R}"; last=${SEC[i]}; }
@@ -861,8 +1281,9 @@ for ((i = 0; i < N; i++)); do
     if [ "${K[i]}" -gt 0 ]; then size=$(human "${K[i]}"); else size=; fi
     printf "  ${D}·    %-30s %7s  skipped: %s${R}\n" "${L[i]}" "$size" "${WHY[i]}"; continue
   fi
-  TODO+=("$i"); plan_kb=$((plan_kb + K[i]))
-  printf "  ${D}%3s${R}  %-30s ${B}%7s${R}  ${D}%s${R}\n" "${#TODO[@]}" "${L[i]}" "$(human "${K[i]}")" "$(back_text "${BK[i]}")"
+  TODO+=("$i")
+  if [ -n "${TR[i]}" ]; then plan_tr=$((plan_tr + K[i])); else plan_kb=$((plan_kb + K[i])); fi
+  printf "  ${D}%3s${R}  %-30s ${B}%7s${R}  ${D}%s${R}\n" "${#TODO[@]}" "${L[i]}" "$(human "${K[i]}")" "$(back_text "${BK[i]}")${INF[i]:+  ${INF[i]}}"
 done
 [ -n "${KEPT_NOTE:-}" ] && echo "  ${D}·    $KEPT_NOTE${R}"
 echo
@@ -877,7 +1298,7 @@ if [ ${#TODO[@]} -eq 0 ]; then
 fi
 
 if [ -n "$DRY" ]; then
-  echo "${B}Would free:${R} ${G}$(human $plan_kb)${R} across ${#TODO[@]} items. Nothing was deleted."
+  echo "${B}Would free:${R} ${G}$(human $plan_kb)${R}$([ $plan_tr -gt 0 ] && echo " and move $(human $plan_tr) to the Trash") across ${#TODO[@]} items. Nothing was deleted."
   notes; exit 0
 fi
 
@@ -886,7 +1307,7 @@ if [ -z "$YES" ]; then
     echo "Not running in a terminal, so nothing was deleted. Add --yes to clean without asking." >&2; exit 2
   fi
   while :; do
-    printf "${B}Clean %s items (%s)?${R} ${D}Enter = yes · numbers to skip, e.g. 2 5 · n = cancel:${R} " "${#TODO[@]}" "$(human $plan_kb)"
+    printf "${B}Clean %s items (%s)?${R} ${D}Enter = yes · numbers to skip, e.g. 2 5 · n = cancel:${R} " "${#TODO[@]}" "$(human $plan_kb)$([ $plan_tr -gt 0 ] && echo ", plus $(human $plan_tr) to the Trash")"
     read -r ans <"$IN" || { echo; echo "Cancelled. Nothing was deleted."; exit 0; }
     ans=${ans//,/ }
     case $ans in
@@ -908,29 +1329,40 @@ run_item() {
   [ -n "${P[i]}" ] && IFS=$'\n' read -d '' -r -a paths < <(printf '%s' "${P[i]}")
   [ -n "${CMD[i]}" ] && IFS=$'\x1f' read -d '' -r -a cmd < <(printf '%s' "${CMD[i]}")
   msg=$(printf "%-30s %7s  removing…" "${L[i]}" "$(human "$before")")
-  if [ ${#cmd[@]} -gt 0 ] && command -v "${cmd[0]}" >/dev/null; then
+  rc=1
+  if [ -n "${TR[i]}" ]; then
+    msg=$(printf "%-30s %7s  moving to the Trash…" "${L[i]}" "$(human "$before")")
+    spin "$msg" trash_all "${paths[@]}"; rc=$?
+  elif [ ${#cmd[@]} -gt 0 ] && command -v "${cmd[0]}" >/dev/null; then
     spin "$msg" "${cmd[@]}"; rc=$?
-  elif [ ${#paths[@]} -gt 0 ]; then
+  fi
+  # No tool, or it failed (e.g. a go binary for the wrong CPU): delete the folders directly,
+  # except where the tool itself is required (NEEDCMD), and never what was meant for the Trash.
+  if [ $rc -ne 0 ] && [ -z "${TR[i]}" ] && [ ${#paths[@]} -gt 0 ] && { [ ${#cmd[@]} -eq 0 ] || [ -z "${ND[i]}" ]; }; then
     spin "$msg" rm -rf "${paths[@]}"; rc=$?
     if [ $rc -ne 0 ]; then   # read-only trees (the Go module cache): make them writable and try once more
       chmod -R u+w "${paths[@]}" 2>/dev/null; spin "$msg" rm -rf "${paths[@]}"; rc=$?
     fi
-  else rc=1; fi
+  fi
   if [ ${#paths[@]} -gt 0 ]; then after=$(kb "${paths[@]}"); freed=$((before - after))
   elif [ $rc -eq 0 ]; then after=0 freed=$before
   else after=$before freed=0; fi
   [ $freed -lt 0 ] && freed=0
-  total=$((total + freed))
-  printf -v row '%s\t%s\t%s\t%s\n' "$NOW" "${L[i]% (*}" "$before" "$freed"; HROWS=$HROWS$row
+  local verb=freed
+  if [ -n "${TR[i]}" ]; then TRASHED=$((TRASHED + freed)) verb="to Trash"   # not freed until the Trash is emptied
+  else
+    total=$((total + freed))
+    printf -v row '%s\t%s\t%s\t%s\n' "$NOW" "${L[i]% (*}" "$before" "$freed"; HROWS=$HROWS$row
+  fi
   if [ $rc -ne 0 ] && [ "$after" -gt 0 ]; then
     FAILED=$((FAILED + 1))
-    printf "%s  ${Y}!${R}  %-30s ${B}%7s${R} freed  ${D}%s left: in use or protected${R}\n" "$EL" "${L[i]}" "$(human $freed)" "$(human "$after")"
+    printf "%s  ${Y}!${R}  %-30s ${B}%7s${R} %s  ${D}%s left: in use or protected${R}\n" "$EL" "${L[i]}" "$(human $freed)" "$verb" "$(human "$after")"
   else
-    printf "%s  ${G}✓${R}  %-30s ${B}%7s${R} freed\n" "$EL" "${L[i]}" "$(human $freed)"
+    printf "%s  ${G}✓${R}  %-30s ${B}%7s${R} %s\n" "$EL" "${L[i]}" "$(human $freed)" "$verb"
   fi
 }
 
-NOW=$(date +%s) HROWS= FAILED=0 before_df=$(diskfree) RUNNING=1
+NOW=$(date +%s) HROWS= FAILED=0 TRASHED=0 before_df=$(diskfree) RUNNING=1
 echo
 for i in "${TODO[@]}"; do [ "${ST[i]}" = todo ] && run_item "$i"; done
 RUNNING=
@@ -939,6 +1371,7 @@ reopen
 
 echo
 echo "${B}Freed:${R} ${G}$(human $total)${R}"
+[ "$TRASHED" -gt 0 ] && echo "${B}Moved to Trash:${R} $(human $TRASHED)  ${D}(empty the Trash to free it; until then you can put anything back)${R}"
 echo "${B}Disk:${R}  $before_df  →  $(diskfree)"
 [ $FAILED -gt 0 ] && echo "${D}$FAILED item(s) were only partly removed; quit the apps using them and run clean again.${R}"
 case " ${BK[*]} " in *" build "*) [ -n "$DEEP" ] && echo "${D}Project folders come back with your usual install or build command (npm install, cargo build, ...).${R}" ;; esac
@@ -950,3 +1383,4 @@ else
   notes
 fi
 exit 0
+}

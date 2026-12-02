@@ -74,7 +74,9 @@ No platform needs root or administrator rights.
 | `clean --yes` | Cleans without asking. Required when not run from a terminal (scripts, CI). |
 | `clean --deep [dir]` | Also browser caches, caches idle for a week, the Trash, and project build folders under `dir` (default: your code folders). |
 | `clean --deep --older 0` | Include build folders of projects edited recently (default: keep the last 14 days). |
+| `clean --all [dir]` | **Everything**, in one plan you confirm once: all of `--deep`, build folders of active projects too, and your own space hogs found by searching (see below). Your files go to the Trash. Never with `--yes`. |
 | `clean --review` | Goes through personal space hogs one at a time and asks `y/N` for each. |
+| `clean --report` | Read-only report: where your space went, when you last used each big thing, duplicate files, and what `clean` / `clean --deep` would free. Save it with `clean --report > report.txt`. |
 | `clean --stats` | Space freed so far, biggest wins, what grows back fastest. |
 | `clean --schedule [daily\|weekly\|off]` | Clean automatically when free space is low. |
 | `cleanspace --config` | Shows the config file, creating it on first use. |
@@ -101,7 +103,7 @@ Everything above, plus:
 
 | Category | Items |
 | --- | --- |
-| Browser caches | Arc, Chrome, Chromium, Brave, Edge, Firefox, Safari, Vivaldi: the disk cache only, and only while the browser is closed. On macOS, `clean` offers to quit a running browser holding over 100 MB of cache and reopens it afterwards (your tabs come back). |
+| Browser caches | Arc, Dia, Chrome, Chromium, Brave, Edge, Firefox, Zen, Safari, Vivaldi: the disk cache only, and only while the browser is closed. On macOS, `clean` offers to quit a running browser holding over 100 MB of cache and reopens it afterwards (your tabs come back). |
 | Browser AI models | The on-device model Chrome and Arc download (about 2.7 GB) |
 | Idle app caches | Cache folders no other rule covers that haven't changed in 7 days, plus Adobe media caches idle for 7 days. Apple's own caches are never touched. |
 | Trash | `~/.Trash` (macOS), `~/.local/share/Trash` (Linux) |
@@ -141,14 +143,65 @@ Deletion never follows junctions or symbolic links, so a `node_modules` made by 
 ### `clean --review`
 
 Interactive. Nothing is removed unless you answer `y`.
+A normal `clean` also offers it right after the "Worth a look yourself" list.
 
 | Item | Action on `y` |
 | --- | --- |
 | Entries in `~/Downloads` over 100 MB, largest first | Moved to the Trash |
 | Files over 1 GB untouched for 6 months (outside hidden folders, `~/Library` and app bundles) | Moved to the Trash |
 | Node versions installed with nvm (the one in use is skipped, the default is labelled) | Deleted |
+| Ollama models, one by one (all at once if the Ollama app is not running) | Deleted with `ollama rm` |
 | Intel Homebrew in `/usr/local` on Apple Silicon | Removed with [Homebrew's official uninstaller](https://github.com/Homebrew/install#uninstall-homebrew) |
 | iOS device backups, Xcode archives, Hugging Face models, Android emulators | Deleted |
+| Duplicate files over 100 MB (byte-for-byte the same; your own files only, not ones inside `~/Library`, hidden, build or app folders) | The copy is moved to the Trash, the original stays |
+| AI model files over 100 MB in your code folders (`.gguf`, `.safetensors`, `.ckpt`, `.pt`, `.pth`, `.onnx`, `.h5`, `.tflite`, `.mlmodel`) | Moved to the Trash |
+| Apps over 300 MB (with their data) not opened in 90 days and whose data hasn't changed in 90 days. Apple's apps and running apps are skipped (macOS) | The app and its data are moved to the Trash |
+| App data over 300 MB that no installed app claims, by name, bundle id or vendor (macOS) | Moved to the Trash |
+| Docker volumes over 1 MB that no container, running or stopped, uses | Deleted with `docker volume rm` |
+
+### `clean --all`
+
+One plan with everything `--report` finds that can be cleaned. You see every item with its size and where it
+goes, skip any by number, and confirm once. Your own files are moved to the Trash, so you can put them back
+until you empty it; Docker volumes can't be, so they are marked *permanent*. It refuses `--yes`, and the
+schedule never runs it.
+
+Nothing here comes from a fixed list of your files. It searches:
+
+| Added to `--deep` | How it is found |
+| --- | --- |
+| Build folders of projects edited recently (`--older 0`, unless you pass `--older`) | The same project search as `--deep`. Folders committed to git or holding a repo or keys are still kept |
+| Every app cache, not only idle ones, one item per cache over 50 MB | Every folder in `~/Library/Caches` and `~/.cache` (macOS) or `~/.cache` (Linux) that no other rule covers. Apple's caches and caches holding data or licences are skipped |
+| Downloads over 100 MB | Each entry in `~/Downloads` |
+| Duplicate files over 100 MB | Every file in your home, outside `~/Library`, hidden, build and app folders: same size, then byte-for-byte. The copy goes, the original stays |
+| AI model files over 100 MB | Every `.gguf`, `.safetensors`, `.ckpt`, `.pt`, `.pth`, `.onnx`, `.h5`, `.tflite`, `.mlmodel` in your code folders |
+| Files over 1 GB untouched for 6 months | The same home search |
+| Apps not opened in 90 days whose data hasn't changed in 90 days (macOS) | Every app in `/Applications` and `~/Applications`, with Spotlight's last-opened date |
+| App data no installed app claims (macOS) | Every folder in `~/Library/Application Support` and `~/Library/Containers`, matched against installed apps' names, bundle ids and vendors |
+| iOS backups, Xcode archives, Hugging Face models, Android emulators, Node versions not in use, Ollama models | Each entry in those folders |
+| Docker volumes no container uses | `docker system df -v` |
+
+Not cleanable by any option: swap (restart to free it) and Docker's disk image, which only shrinks from Docker
+Desktop → Troubleshoot → Clean / Purge data.
+
+### `clean --report`
+
+Read-only: nothing is deleted and nothing is asked, so it is safe to run any time, even while another `clean` runs.
+It answers "what is filling my disk, and do I still use it?" in one page:
+
+| Section | What it shows | How "in use" is judged |
+| --- | --- | --- |
+| Safe to clean | The biggest items of the `clean --deep` plan, which tier removes each, and the totals | The same rules as `clean` (running apps skipped, recent projects kept) |
+| Where the space is | The 10 biggest folders in your home | |
+| Apps (macOS) | Each app over 300 MB with its data and caches (`Application Support`, `Caches`, `Containers`) | When you last opened it (Spotlight's `kMDItemLastUsedDate`), or else whether its data changed in the last 90 days (Spotlight has no record for apps started from a terminal). Neither is highlighted |
+| App data no installed app claims (macOS) | Data folders over 300 MB that no installed app's name, bundle id or vendor matches | Left by an uninstalled app, or used by a command-line tool, so check first |
+| Project build folders | Build folders per project under your code folders, biggest first | When a source file in the project last changed: in the last `older_days`, idle, or idle over 90 days |
+| Largest files | The 15 biggest files over 100 MB in your home | When each last changed |
+| Duplicate files | Files over 100 MB whose content is byte-for-byte the same (same size, then `cmp`) | Hard links are not counted. APFS copies can share space, so deleting one may free less |
+| Docker | `docker system df`, with the command for unused volumes (which `clean` never removes) | |
+
+It then shows the "Worth a look yourself" list and the next command to run. A report takes one to three minutes:
+it walks your whole home folder, in parallel with the scan. `--report` is not in the Windows version yet.
 
 ## Automatic cleaning
 

@@ -1,6 +1,6 @@
 # Requirements
 
-cleanspace 2.2. Each requirement has an ID. "Test" names the check in `tests/run.sh` that covers it,
+cleanspace 2.3. Each requirement has an ID. "Test" names the check in `tests/run.sh` that covers it,
 or says how it is verified.
 
 ## Functional requirements
@@ -21,7 +21,7 @@ or says how it is verified.
 | --- | --- | --- |
 | F6 | In a terminal, ask once: Enter cleans everything, numbers skip items, `n` cancels. Bad input asks again. | skipped item 1 kept, answer n cancels |
 | F7 | `--yes` cleans without asking. Without a terminal and without `--yes`, nothing is deleted and the exit code is 2. | non-interactive without --yes exits 2 |
-| F8 | Personal data (Downloads, backups, archives, AI models, Node versions, large old files) is never deleted except in `--review`, one item at a time, after `y`. Downloads and large files go to the Trash. | Downloads untouched |
+| F8 | Personal data (Downloads, backups, archives, AI models, Node versions, large old files, duplicate files, apps, unclaimed app data, Docker volumes) is never deleted except in `--review`, one item at a time, after `y`, or in `--all`, after the whole plan has been shown and confirmed (never with `--yes`). Everything except backups, Node versions, Ollama/Hugging Face models and Docker volumes goes to the Trash. | Downloads untouched |
 | F9 | Exclusions in the config file match item names or paths, with `*` wildcards. An exclusion inside an item's folder protects the whole item. | excluded label kept |
 
 ### What gets cleaned
@@ -46,6 +46,11 @@ or says how it is verified.
 
 | F24 | If Docker Desktop's `daemon.json` keeps more than 5 GB of build cache, an interactive run offers to cap it at 5 GB (other settings untouched). | Docker cap is offered, Docker cap written, Docker cap not offered once capped |
 | F25 | On macOS, swap over 2 GB is reported with the fix (restart). | manual |
+| F26 | `--report` is read-only (no deletion, no questions, no lock). It shows the `--deep` plan's biggest items and totals per tier; the biggest home folders; on macOS each app over 300 MB with its data and when it was last opened, and data folders no installed app claims; build folders per project labelled by last edit; the largest files; files over 100 MB with identical content (hard links excluded); Docker usage. macOS and Linux only for now. | --report deletes nothing, keeps old build folders, finds an identical copy, ignores same-size files with different content, labels an idle/active project |
+| F28 | `--review` acts on what `--report` finds: duplicate files over 100 MB outside `~/Library`, hidden, build and app folders (the copy is trashed, the original kept); AI model files over 100 MB in code folders; on macOS, non-Apple apps over 300 MB that aren't running, weren't opened in 90 days and whose data didn't change in 90 days (app and data trashed), and app data over 300 MB no installed app claims by name, bundle id or vendor; Docker volumes over 1 MB no container uses. | review offers the copy, not the original; review offers model files in projects; review skips model files in build folders; review offers an unused Docker volume; review never offers a volume in use; review removes the unused volume on y; review offers an app with no record of opening; review leaves an app whose data changed recently; review offers app data no app claims; review counts a vendor's other folders as claimed |
+| F29 | `--all` adds to `--deep`: build folders of active projects (`--older 0` unless given), every app cache not only idle ones (one item per cache over 50 MB), and, found by searching, Downloads entries, duplicate copies, AI model files, files over 1 GB untouched for 6 months, backups/archives/HF models/emulators/unused Node versions/Ollama models, unused apps and unclaimed app data (macOS), and unused Docker volumes. Your files go to the Trash (shown as such, and counted apart from what is freed); Docker volumes are permanent. `--all --yes` exits 2. | --all refuses --yes; --all plan has an active project's build folder, the duplicate copy, the model file, the big download, the unused Docker volume, a cache no rule names; --all moves the copy and the model to the Trash, keeps the original, removes an active project's build folder, keeps git-tracked build folders, deletes the unused volume |
+| F30 | A path that is already in an item, or inside a folder that is, is not added to another item (no double counting, no deleting twice). On macOS, `--deep` also looks for idle caches in `~/.cache`. | --all plan has a cache no rule names |
+| F27 | Code folders that are the same folder under two names (`~/code` and `~/Code` on a case-insensitive disk) are searched once. | --report lists a folder once, whatever its case |
 
 ### Lifecycle
 
@@ -66,6 +71,7 @@ or says how it is verified.
 | N4 | **Concurrency:** one run at a time (lock with PID). A stale lock from a crashed run is taken over. | lock tests |
 | N5 | **Interrupts:** Ctrl-C stops the current deletion, reports what was freed so far, records it, and exits 130. | manual |
 | N6 | **Portability:** macOS (bash 3.2, BSD tools), Linux and WSL (GNU tools) via `cleanspace`, and Windows 10/11 via `cleanspace.ps1` (Windows PowerShell 5.1 or PowerShell 7). Same options, output and config format everywhere. No dependencies beyond a standard system. | CI on macos-latest (system bash 3.2), ubuntu-latest and windows-latest (PowerShell 5.1 and 7) |
+| N15 | **Safe to rewrite mid-run:** the whole script is parsed before it runs (its body is one `{ ... }` block), so a copy rewritten in place while a run waits at a prompt (an editor, a dev checkout, the schedule's copy being refreshed) doesn't break that run. | script edited mid-run finishes the run, has no syntax error |
 | N14 | **Windows deletion safety:** never follow junctions or symbolic links when measuring or deleting (pnpm and `npm link` use them). Locked files are skipped, not fatal. | tests/run.ps1: junction target survives |
 | N7 | **Speed:** a default scan finishes in under 30 s on a typical developer laptop. `--deep` cost grows with the size of the code folders. | measured: 16 s default, 18 s deep on the dev machine |
 | N8 | **Accessibility and output:** honours `NO_COLOR` and `TERM=dumb`. No color, spinners or progress lines when output isn't a terminal, so logs stay clean. Plain-language messages. | code review |
